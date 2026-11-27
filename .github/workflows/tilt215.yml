@@ -1,0 +1,606 @@
+# .215 tilt (combine) — 8 chunks in 3 phases (chained start equities) + merge.
+#
+# Runs the full .215 tilt on the free GitHub Actions 2-core runner.
+# The .215 brain is the .214 tree (the FIRST PASS) combined with the
+# .213 research fix, the .212 likelihood brain's leg selection +
+# conviction sizing, and four new mechanisms: the silence fix
+# (2-key RULE_CEILING p_floor 0.9 / edge_min 0.02 + freeze tripwire +
+# refused-legs veto), one-point-more at the measured sweet spot
+# (band 0.9-1.0 x margin 0.00, PRA its own metric), the R2 pace gate,
+# and per-family research pre-feed (sports +0.2253 measured, 10
+# families unmeasured at 0.0). The tilt proves .215 makes REAL
+# DOLLARS at real $50 scale and keeps trading (no stall Nov 20-24,
+# rule never exceeds the ceiling, research does not lose money,
+# R2s make money, sweet-spot legs pay real dollars per win).
+# Long jobs run on GitHub Actions, not the local VM (owner rule) —
+# and never on the EC2 live host, where K9 is live and trading.
+#
+# SPORTS-ONLY: this tilt covers the sports windows only — no
+# non-sports families in the feed (the 1.3 GB feed cannot fit the
+# 100 MB tarball limit) — but the research store IS included, so the
+# tilt measures the research mechanism for real.
+#
+# CHUNK CHAINING (run_tilt215.py — chunks are NOT independent):
+#   live A ($50 fixed) -> live B (starts at A end eq)
+#       -> live 171C + live C (start at B end eq)
+#   sim  A ($17.41 fixed) -> sim B (starts at A end eq)
+#       -> sim 171C + sim C (start at B end eq)
+# So the workflow is 3 phases, each phase's chunks in parallel as
+# separate matrix jobs, plus a merge job:
+#   phase1: live-A, sim-A (fixed starts).
+#   phase2 (needs phase1): live-B, sim-B (start eq read from the
+#     phase-1 artifact's result.json, downloaded into
+#     backtest/runs/<pred>/ — run_tilt215.py --chunk reads it there).
+#   phase3 (needs phase2): live-171C, live-C, sim-171C, sim-C
+#     (start eq from the phase-2 artifact).
+#   merge (needs phase3): downloads all 8 chunk artifacts into
+#     backtest/runs/, runs the 4 merges (--merge live215-171/200,
+#     sim215-171/200) + scoring + risk replay
+#     on each, uploads tilt215-results.
+# Each chunk job is one chunk. Total workflow wall ~5.5-7h.
+# Per-job limit is what binds, and every job is under it. The
+# differential + counterfactual run LOCALLY afterwards — they read
+# the .203/.201 baselines, which live on the local VM.
+#
+# Payload: downloaded at run time from the private repo (see the
+# "Check out private payload repo" step in each job). The tarballs are
+# NOT in this repo. The private repo holds the code under test, the
+# recorded data, and the model. The token that reads it is a repository
+# Secret (PRIVATE_REPO_TOKEN) — it never appears in this file.
+# The .215 tarball (15,444,630 B, sha256
+# f48318b33f10c2dacaa52bb91fc88225908d42a625dcce6d430094dc9fff75e9)
+# lives in the private repo at tilt215/tilt215-tilt.tar.gz; the .204
+# deeper + recorded_live tarballs are REUSED from tilt204/ (already in
+# the private repo). merge_chunks.py + merge_full.py are BOTH in the
+# .215 tarball (the .212/.213 merge defect — the driver calls
+# stitch/merge_chunks.py from finish_config). research_store/ (200 JSON
+# files, 12 MB) is in the tarball at the work-dir root — isolated_bot.py
+# expects it there; without it the research arm returns "unavailable"
+# on every leg. If the driver log says "research: RecordedResearchFetcher
+# unavailable", the store did not land at the work-dir root — stop and
+# fix the extract, do not let the tilt run blind.
+#
+# Trigger: this file landing on main (push, paths filter) runs it exactly
+# once, on the complete tree. The payload tarballs do NOT match the paths
+# filter, so uploading them does not trigger this workflow.
+# workflow_dispatch is here for manual re-runs.
+#
+# No secrets, no API keys, no live venue contact, no deploy. The tilt is
+# a paper backtest on recorded data (model prices). The only third-party
+# dep is numpy.
+#
+# Two runner adaptations (no code under test changed):
+# - isolated_bot.py hardcodes ENTRY_FIX=/home/hatch/workspace/... for the
+#   sports price-trajectory sources. The workflow symlinks that path to
+#   the extracted tilt215/deeper/ dir, so the harness runs unchanged.
+# - The price cache is validated by a signature built from the sources'
+#   mtimes + sizes. The workflow restores the original mtimes with touch,
+#   so the cache loads directly. If a sig ever mismatches, the first chunk
+#   rebuilds that cache from the sources (slower, still correct) and later
+#   chunks hit the rebuilt cache.
+#   Cache signature VERIFIED at staging: stored sig matches the computed
+#   sig exactly (1795514949.0613108:73877203:1795514950.7272139:32046485:
+#   1795514950.7552319:248749) — same sources as .204/.206/.213/.214.
+name: .215 tilt (parallel chunks)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/tilt215.yml'
+  workflow_dispatch:
+
+jobs:
+  phase1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: live
+            letter: A
+          - kind: sim
+            letter: A
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Check out private payload repo
+        uses: actions/checkout@v4
+        with:
+          repository: Kaidsic/kalshi-combo-bot-private
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: private-payload
+          sparse-checkout: |
+            tilt215/
+            tilt204/
+
+      - name: Free disk space
+        run: |
+          echo "=== disk before cleanup ==="
+          df -h
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          echo "=== disk after cleanup ==="
+          df -h
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy
+
+      - name: Extract tilt payload
+        run: |
+          set -e
+          ls -la private-payload/tilt215/ private-payload/tilt204/
+          mkdir -p tilt215
+          tar -xzf private-payload/tilt215/tilt215-tilt.tar.gz -C tilt215/
+          tar -xzf private-payload/tilt204/tilt204-deeper.tar.gz -C tilt215/
+          tar -xzf private-payload/tilt204/tilt204-recorded_live.tar.gz -C tilt215/
+          echo "=== payload layout ==="
+          ls tilt215/ tilt215/backtest/
+          test -f tilt215/backtest/deeper_cache.npz
+          test -f tilt215/backtest/stitch/merge_chunks.py
+          test -f tilt215/backtest/stitch/merge_full.py
+          test -f tilt215/deeper/trajectories_all.json
+          test -f tilt215/deeper/verdicts_all.json
+          test -f tilt215/deeper/manifest.json
+          test -f tilt215/recorded_live/20261020_BOSDET.jsonl
+          test -f tilt215/run_tilt215.py
+          test -d tilt215/research_store
+          echo "payload OK"
+
+      - name: Wire the ENTRY_FIX path (isolated_bot.py hardcodes it)
+        run: |
+          sudo mkdir -p /home/hatch/workspace/job9-blueprint-brain-20261124
+          sudo ln -s "$GITHUB_WORKSPACE/tilt215/deeper" /home/hatch/workspace/job9-blueprint-brain-20261124/deeper
+          ls -la /home/hatch/workspace/job9-blueprint-brain-20261124/deeper/
+
+      - name: Restore source mtimes so the price caches validate
+        run: |
+          touch -d @1795514949.0613108 tilt215/deeper/trajectories_all.json
+          touch -d @1795514950.7272139 tilt215/deeper/verdicts_all.json
+          touch -d @1795514950.7552319 tilt215/deeper/manifest.json
+          python3 - <<'EOF'
+          import numpy as np, os
+          for cache, paths in [
+              ('tilt215/backtest/deeper_cache.npz',
+               [('tilt215/deeper/trajectories_all.json',),
+                ('tilt215/deeper/verdicts_all.json',),
+                ('tilt215/deeper/manifest.json',)])]:
+              z = np.load(cache, allow_pickle=True)
+              sig = "%s:%s:%s:%s:%s:%s" % tuple(
+                  v for p in paths for v in (os.path.getmtime(p[0]), os.path.getsize(p[0])))
+              print(cache, 'CACHE VALID' if sig == str(z['sig']) else 'CACHE MISMATCH - chunk will rebuild from sources (slower, still correct)')
+          EOF
+
+      - name: Run one .215 chunk (phase 1 — fixed start equity)
+        run: |
+          set -o pipefail
+          cd tilt215
+          python3 run_tilt215.py --chunk "${{ matrix.kind }}215-${{ matrix.letter }}" 2>&1 | tee "chunk-${{ matrix.kind }}215-${{ matrix.letter }}.log"
+          test -f "backtest/runs/${{ matrix.kind }}215-${{ matrix.letter }}/result.json"
+          echo "=== chunk result ==="
+          python3 -c "import json; r=json.load(open('backtest/runs/${{ matrix.kind }}215-${{ matrix.letter }}/result.json')); print({k: r[k] for k in ('admits','settled','wins','staked','audit_sum_settled_totals','equity')})"
+
+      - name: Assemble chunk artifact
+        if: always()
+        run: |
+          mkdir -p "chunk-${{ matrix.kind }}215-${{ matrix.letter }}"
+          d="tilt215/backtest/runs/${{ matrix.kind }}215-${{ matrix.letter }}"
+          for f in result.json admits.jsonl settles.jsonl eval.log knobs.json; do
+            [ -f "$d/$f" ] && cp "$d/$f" "chunk-${{ matrix.kind }}215-${{ matrix.letter }}/" || true
+          done
+          cp "tilt215/chunk-${{ matrix.kind }}215-${{ matrix.letter }}.log" "chunk-${{ matrix.kind }}215-${{ matrix.letter }}/" 2>/dev/null || true
+          echo "=== chunk artifact ==="
+          find "chunk-${{ matrix.kind }}215-${{ matrix.letter }}" -type f | sort
+          du -sh "chunk-${{ matrix.kind }}215-${{ matrix.letter }}"
+
+      - name: Upload chunk artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tilt215-${{ matrix.kind }}215-${{ matrix.letter }}
+          path: chunk-${{ matrix.kind }}215-${{ matrix.letter }}/
+          retention-days: 30
+
+      - name: Disk space after chunk
+        if: always()
+        run: df -h
+
+  phase2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    needs: phase1
+    if: always()
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: live
+            letter: B
+            pred: live215-A
+          - kind: sim
+            letter: B
+            pred: sim215-A
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Check out private payload repo
+        uses: actions/checkout@v4
+        with:
+          repository: Kaidsic/kalshi-combo-bot-private
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: private-payload
+          sparse-checkout: |
+            tilt215/
+            tilt204/
+
+      - name: Free disk space
+        run: |
+          echo "=== disk before cleanup ==="
+          df -h
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          echo "=== disk after cleanup ==="
+          df -h
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy
+
+      - name: Extract tilt payload
+        run: |
+          set -e
+          mkdir -p tilt215
+          tar -xzf private-payload/tilt215/tilt215-tilt.tar.gz -C tilt215/
+          tar -xzf private-payload/tilt204/tilt204-deeper.tar.gz -C tilt215/
+          tar -xzf private-payload/tilt204/tilt204-recorded_live.tar.gz -C tilt215/
+          test -f tilt215/backtest/deeper_cache.npz
+          test -f tilt215/backtest/stitch/merge_chunks.py
+          test -f tilt215/backtest/stitch/merge_full.py
+          test -f tilt215/deeper/trajectories_all.json
+          test -f tilt215/run_tilt215.py
+          test -d tilt215/research_store
+          echo "payload OK"
+
+      - name: Wire the ENTRY_FIX path (isolated_bot.py hardcodes it)
+        run: |
+          sudo mkdir -p /home/hatch/workspace/job9-blueprint-brain-20261124
+          sudo ln -s "$GITHUB_WORKSPACE/tilt215/deeper" /home/hatch/workspace/job9-blueprint-brain-20261124/deeper
+
+      - name: Restore source mtimes so the price caches validate
+        run: |
+          touch -d @1795514949.0613108 tilt215/deeper/trajectories_all.json
+          touch -d @1795514950.7272139 tilt215/deeper/verdicts_all.json
+          touch -d @1795514950.7552319 tilt215/deeper/manifest.json
+
+      - name: Download predecessor chunk artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tilt215-${{ matrix.pred }}
+          path: tilt215/backtest/runs/${{ matrix.pred }}/
+
+      - name: Run one .215 chunk (phase 2 — chained start equity)
+        run: |
+          set -o pipefail
+          cd tilt215
+          echo "=== predecessor ${{ matrix.pred }} equity ==="
+          python3 -c "import json; print(json.load(open('backtest/runs/${{ matrix.pred }}/result.json'))['equity'])"
+          python3 run_tilt215.py --chunk "${{ matrix.kind }}215-${{ matrix.letter }}" 2>&1 | tee "chunk-${{ matrix.kind }}215-${{ matrix.letter }}.log"
+          test -f "backtest/runs/${{ matrix.kind }}215-${{ matrix.letter }}/result.json"
+          echo "=== chunk result ==="
+          python3 -c "import json; r=json.load(open('backtest/runs/${{ matrix.kind }}215-${{ matrix.letter }}/result.json')); print({k: r[k] for k in ('admits','settled','wins','staked','audit_sum_settled_totals','equity')})"
+
+      - name: Assemble chunk artifact
+        if: always()
+        run: |
+          mkdir -p "chunk-${{ matrix.kind }}215-${{ matrix.letter }}"
+          d="tilt215/backtest/runs/${{ matrix.kind }}215-${{ matrix.letter }}"
+          for f in result.json admits.jsonl settles.jsonl eval.log knobs.json; do
+            [ -f "$d/$f" ] && cp "$d/$f" "chunk-${{ matrix.kind }}215-${{ matrix.letter }}/" || true
+          done
+          cp "tilt215/chunk-${{ matrix.kind }}215-${{ matrix.letter }}.log" "chunk-${{ matrix.kind }}215-${{ matrix.letter }}/" 2>/dev/null || true
+          find "chunk-${{ matrix.kind }}215-${{ matrix.letter }}" -type f | sort
+
+      - name: Upload chunk artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tilt215-${{ matrix.kind }}215-${{ matrix.letter }}
+          path: chunk-${{ matrix.kind }}215-${{ matrix.letter }}/
+          retention-days: 30
+
+      - name: Disk space after chunk
+        if: always()
+        run: df -h
+
+  phase3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    needs: phase2
+    if: always()
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: live
+            letter: 171C
+            pred: live215-B
+          - kind: live
+            letter: C
+            pred: live215-B
+          - kind: sim
+            letter: 171C
+            pred: sim215-B
+          - kind: sim
+            letter: C
+            pred: sim215-B
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Check out private payload repo
+        uses: actions/checkout@v4
+        with:
+          repository: Kaidsic/kalshi-combo-bot-private
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: private-payload
+          sparse-checkout: |
+            tilt215/
+            tilt204/
+
+      - name: Free disk space
+        run: |
+          echo "=== disk before cleanup ==="
+          df -h
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          echo "=== disk after cleanup ==="
+          df -h
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy
+
+      - name: Extract tilt payload
+        run: |
+          set -e
+          mkdir -p tilt215
+          tar -xzf private-payload/tilt215/tilt215-tilt.tar.gz -C tilt215/
+          tar -xzf private-payload/tilt204/tilt204-deeper.tar.gz -C tilt215/
+          tar -xzf private-payload/tilt204/tilt204-recorded_live.tar.gz -C tilt215/
+          test -f tilt215/backtest/deeper_cache.npz
+          test -f tilt215/backtest/stitch/merge_chunks.py
+          test -f tilt215/backtest/stitch/merge_full.py
+          test -f tilt215/deeper/trajectories_all.json
+          test -f tilt215/run_tilt215.py
+          test -d tilt215/research_store
+          echo "payload OK"
+
+      - name: Wire the ENTRY_FIX path (isolated_bot.py hardcodes it)
+        run: |
+          sudo mkdir -p /home/hatch/workspace/job9-blueprint-brain-20261124
+          sudo ln -s "$GITHUB_WORKSPACE/tilt215/deeper" /home/hatch/workspace/job9-blueprint-brain-20261124/deeper
+
+      - name: Restore source mtimes so the price caches validate
+        run: |
+          touch -d @1795514949.0613108 tilt215/deeper/trajectories_all.json
+          touch -d @1795514950.7272139 tilt215/deeper/verdicts_all.json
+          touch -d @1795514950.7552319 tilt215/deeper/manifest.json
+
+      - name: Download predecessor chunk artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tilt215-${{ matrix.pred }}
+          path: tilt215/backtest/runs/${{ matrix.pred }}/
+
+      - name: Run one .215 chunk (phase 3 — chained start equity)
+        run: |
+          set -o pipefail
+          cd tilt215
+          echo "=== predecessor ${{ matrix.pred }} equity ==="
+          python3 -c "import json; print(json.load(open('backtest/runs/${{ matrix.pred }}/result.json'))['equity'])"
+          python3 run_tilt215.py --chunk "${{ matrix.kind }}215-${{ matrix.letter }}" 2>&1 | tee "chunk-${{ matrix.kind }}215-${{ matrix.letter }}.log"
+          test -f "backtest/runs/${{ matrix.kind }}215-${{ matrix.letter }}/result.json"
+          echo "=== chunk result ==="
+          python3 -c "import json; r=json.load(open('backtest/runs/${{ matrix.kind }}215-${{ matrix.letter }}/result.json')); print({k: r[k] for k in ('admits','settled','wins','staked','audit_sum_settled_totals','equity')})"
+
+      - name: Assemble chunk artifact
+        if: always()
+        run: |
+          mkdir -p "chunk-${{ matrix.kind }}215-${{ matrix.letter }}"
+          d="tilt215/backtest/runs/${{ matrix.kind }}215-${{ matrix.letter }}"
+          for f in result.json admits.jsonl settles.jsonl eval.log knobs.json; do
+            [ -f "$d/$f" ] && cp "$d/$f" "chunk-${{ matrix.kind }}215-${{ matrix.letter }}/" || true
+          done
+          cp "tilt215/chunk-${{ matrix.kind }}215-${{ matrix.letter }}.log" "chunk-${{ matrix.kind }}215-${{ matrix.letter }}/" 2>/dev/null || true
+          find "chunk-${{ matrix.kind }}215-${{ matrix.letter }}" -type f | sort
+
+      - name: Upload chunk artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tilt215-${{ matrix.kind }}215-${{ matrix.letter }}
+          path: chunk-${{ matrix.kind }}215-${{ matrix.letter }}/
+          retention-days: 30
+
+      - name: Disk space after chunk
+        if: always()
+        run: df -h
+
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    needs: phase3
+    if: always()
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Check out private payload repo
+        uses: actions/checkout@v4
+        with:
+          repository: Kaidsic/kalshi-combo-bot-private
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: private-payload
+          sparse-checkout: |
+            tilt215/
+            tilt204/
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy
+
+      - name: Extract tilt payload
+        run: |
+          set -e
+          mkdir -p tilt215
+          tar -xzf private-payload/tilt215/tilt215-tilt.tar.gz -C tilt215/
+          tar -xzf private-payload/tilt204/tilt204-deeper.tar.gz -C tilt215/
+          tar -xzf private-payload/tilt204/tilt204-recorded_live.tar.gz -C tilt215/
+          test -f tilt215/run_tilt215.py
+          test -f tilt215/backtest/stitch/merge_chunks.py
+          test -f tilt215/backtest/stitch/merge_full.py
+          test -d tilt215/research_store
+          echo "payload OK"
+
+      - name: Download live215-A
+        uses: actions/download-artifact@v4
+        with:
+          name: tilt215-live215-A
+          path: tilt215/backtest/runs/live215-A/
+      - name: Download live215-B
+        uses: actions/download-artifact@v4
+        with:
+          name: tilt215-live215-B
+          path: tilt215/backtest/runs/live215-B/
+      - name: Download live215-171C
+        uses: actions/download-artifact@v4
+        with:
+          name: tilt215-live215-171C
+          path: tilt215/backtest/runs/live215-171C/
+      - name: Download live215-C
+        uses: actions/download-artifact@v4
+        with:
+          name: tilt215-live215-C
+          path: tilt215/backtest/runs/live215-C/
+      - name: Download sim215-A
+        uses: actions/download-artifact@v4
+        with:
+          name: tilt215-sim215-A
+          path: tilt215/backtest/runs/sim215-A/
+      - name: Download sim215-B
+        uses: actions/download-artifact@v4
+        with:
+          name: tilt215-sim215-B
+          path: tilt215/backtest/runs/sim215-B/
+      - name: Download sim215-171C
+        uses: actions/download-artifact@v4
+        with:
+          name: tilt215-sim215-171C
+          path: tilt215/backtest/runs/sim215-171C/
+      - name: Download sim215-C
+        uses: actions/download-artifact@v4
+        with:
+          name: tilt215-sim215-C
+          path: tilt215/backtest/runs/sim215-C/
+
+      - name: Run the 4 merges + scoring + risk replay
+        run: |
+          set -o pipefail
+          cd tilt215
+          ls backtest/runs/
+          for c in live215-A live215-B live215-171C live215-C sim215-A sim215-B sim215-171C sim215-C; do
+            test -f "backtest/runs/$c/result.json" || { echo "MISSING chunk $c"; exit 1; }
+          done
+          python3 run_tilt215.py --merge live215-171 2>&1 | tee merges215.log
+          python3 run_tilt215.py --merge live215-200 2>&1 | tee -a merges215.log
+          python3 run_tilt215.py --merge sim215-171 2>&1 | tee -a merges215.log
+          python3 run_tilt215.py --merge sim215-200 2>&1 | tee -a merges215.log
+          echo "=== merged results ==="
+          for m in live215-171 live215-200 sim215-171 sim215-200; do
+            python3 -c "import json; r=json.load(open('backtest/runs/$m/result.json')); print('$m', {k: r[k] for k in ('admits','settled','wins','staked','audit_sum_settled_totals','equity')})"
+          done
+
+      - name: Assemble results artifact
+        if: always()
+        run: |
+          mkdir -p results
+          cd tilt215
+          for c in live215-A live215-B live215-171C live215-C sim215-A sim215-B sim215-171C sim215-C; do
+            d="backtest/runs/$c"
+            if [ -f "$d/result.json" ]; then
+              mkdir -p "../results/$c"
+              cp "$d/result.json" "$d/admits.jsonl" "$d/settles.jsonl" "$d/eval.log" "$d/knobs.json" "../results/$c/" 2>/dev/null || true
+            fi
+          done
+          for m in live215-171 live215-200 sim215-171 sim215-200; do
+            d="backtest/runs/$m"
+            if [ -f "$d/result.json" ]; then
+              mkdir -p "../results/$m"
+              cp "$d/result.json" "$d/admits.jsonl" "$d/settles.jsonl" "$d/eval.log" "$d/knobs.json" "../results/$m/" 2>/dev/null || true
+              [ -f "$d/beats_random.json" ] && cp "$d/beats_random.json" "../results/$m/"
+              [ -f "$d/hedger_report.json" ] && cp "$d/hedger_report.json" "../results/$m/"
+            fi
+          done
+          cp tilt-driver215.log ../results/ 2>/dev/null || true
+          cp merges215.log ../results/ 2>/dev/null || true
+          echo "=== results ==="
+          find ../results -type f | sort
+          du -sh ../results
+
+      - name: Upload tilt results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tilt215-results
+          path: results/
+          retention-days: 30
+
+      - name: Disk space after merge
+        if: always()
+        run: df -h
