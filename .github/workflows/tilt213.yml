@@ -1,0 +1,183 @@
+# Tilt — live + sim, 8 chunks, then merges + scoring + risk replay.
+#
+# Runs a full paper backtest (tilt) on the free GitHub Actions 2-core
+# runner. The tilt runs the backtest driver over recorded data at two
+# scales (live scale, then sim scale), then merges the chunk results
+# and scores them. Long jobs run on GitHub Actions, not the local VM
+# (owner rule) — and never on the EC2 live host, where the live bot
+# runs.
+#
+# What runs: run_tilt213.py (resume-safe; re-run #2 seeds the 4 live
+# chunks from run #1, so they are SKIPPED and only the sim chunks run
+# fresh, then the four merges).
+# Live scale FIRST ($50 bankroll): live213-A -> live213-B (chained) ->
+# live213-171C (chained from B) -> live213-C (chained from B); then sim
+# scale ($17.41): sim213-A/B/171C/C, same chaining; then the four merges
+# (live213-171, live213-200, sim213-171, sim213-200) with scoring
+# + risk replay on each.
+# The differential + packaging run LOCALLY afterwards.
+#
+# Trigger: this file landing on main (push, paths filter) runs it exactly
+# once, on the complete tree. The payload tarballs do NOT match the paths
+# filter, so uploading them does not trigger this workflow.
+# workflow_dispatch is here for manual re-runs.
+#
+# Payload: downloaded at run time from the private repo (see the
+# "Check out private payload repo" step). The tarballs are NOT in
+# this repo. The private repo holds the code under test, the recorded
+# data, and the model. The token that reads it is a repository Secret
+# (PRIVATE_REPO_TOKEN) — it never appears in this file.
+#
+# No secrets, no API keys, no live venue contact, no deploy. The tilt is a
+# paper backtest on recorded data (model prices). The only third-party dep
+# is numpy. Expected runtime ~2-4h (8 chunks ~17-46m each,
+# merges/scoring ~10m) — well inside the 6h job limit. If the single
+# job ever threatens 360 min, the driver supports --phase live / --phase
+# sim as parallel jobs; --phase all is used here.
+#
+# Two runner adaptations (no code under test changed):
+# - isolated_bot.py hardcodes ENTRY_FIX=/home/hatch/workspace/... for the
+#   price-trajectory sources. The workflow symlinks that path to the
+#   extracted tilt213/deeper/ dir, so the harness runs unchanged.
+# - The price cache (deeper_cache.npz) is validated by a signature built
+#   from the sources' mtimes + sizes. The workflow restores the original
+#   mtimes with touch, so the cache loads directly. If the sig ever
+#   mismatches, the first chunk rebuilds the cache from the sources
+#   (slower, still correct) and later chunks hit the rebuilt cache.
+name: .213 tilt (live+sim, 8 chunks)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/tilt213.yml'
+  workflow_dispatch:
+
+jobs:
+  tilt213:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Check out private payload repo
+        uses: actions/checkout@v4
+        with:
+          repository: Kaidsic/kalshi-combo-bot-private
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: private-payload
+          sparse-checkout: |
+            tilt213/
+            tilt204/
+
+      - name: Free disk space
+        run: |
+          echo "=== disk before cleanup ==="
+          df -h
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          echo "=== disk after cleanup ==="
+          df -h
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy
+
+      - name: Extract tilt payload
+        run: |
+          set -e
+          ls -la private-payload/tilt213/ private-payload/tilt204/
+          mkdir -p tilt213
+          tar -xzf private-payload/tilt204/tilt204-recorded_live.tar.gz -C tilt213/
+          tar -xzf private-payload/tilt204/tilt204-deeper.tar.gz -C tilt213/
+          tar -xzf private-payload/tilt213/tilt213-tilt.tar.gz -C tilt213/
+          echo "=== payload layout ==="
+          ls tilt213/ tilt213/backtest/
+          test -f tilt213/backtest/deeper_cache.npz
+          test -f tilt213/deeper/trajectories_all.json
+          test -f tilt213/deeper/verdicts_all.json
+          test -f tilt213/deeper/manifest.json
+          test -f tilt213/recorded_live/20261020_BOSDET.jsonl
+          test -f tilt213/run_tilt213.py
+          test -d tilt213/research_store
+          echo "payload OK"
+
+      - name: Wire the ENTRY_FIX path (isolated_bot.py hardcodes it)
+        run: |
+          sudo mkdir -p /home/hatch/workspace/job9-blueprint-brain-20261124
+          sudo ln -s "$GITHUB_WORKSPACE/tilt213/deeper" /home/hatch/workspace/job9-blueprint-brain-20261124/deeper
+          ls -la /home/hatch/workspace/job9-blueprint-brain-20261124/deeper/
+
+      - name: Restore source mtimes so the price cache validates
+        run: |
+          touch -d @1795514949.0613108 tilt213/deeper/trajectories_all.json
+          touch -d @1795514950.7272139 tilt213/deeper/verdicts_all.json
+          touch -d @1795514950.7552319 tilt213/deeper/manifest.json
+          python3 - <<'EOF'
+          import numpy as np, os
+          z = np.load('tilt213/backtest/deeper_cache.npz', allow_pickle=True)
+          sig = "%s:%s:%s:%s:%s:%s" % (
+              os.path.getmtime('tilt213/deeper/trajectories_all.json'), os.path.getsize('tilt213/deeper/trajectories_all.json'),
+              os.path.getmtime('tilt213/deeper/verdicts_all.json'), os.path.getsize('tilt213/deeper/verdicts_all.json'),
+              os.path.getmtime('tilt213/deeper/manifest.json'), os.path.getsize('tilt213/deeper/manifest.json'))
+          print('computed sig:', sig)
+          print('stored   sig:', str(z['sig']))
+          print('CACHE VALID' if sig == str(z['sig']) else 'CACHE MISMATCH - first chunk will rebuild from sources (slower, still correct)')
+          EOF
+
+      - name: Run the .213 tilt (8 chunks + merges/scoring/risk replay)
+        run: |
+          set -o pipefail
+          cd tilt213
+          python3 run_tilt213.py --phase all 2>&1 | tee tilt213-run.log
+          echo "=== driver log tail ==="
+          tail -25 tilt-driver213.log
+
+      - name: Assemble results artifact
+        if: always()
+        run: |
+          mkdir -p results
+          cd tilt213
+          for c in live213-A live213-B live213-171C live213-C sim213-A sim213-B sim213-171C sim213-C; do
+            d="backtest/runs/$c"
+            if [ -f "$d/result.json" ]; then
+              mkdir -p "../results/$c"
+              cp "$d/result.json" "$d/admits.jsonl" "$d/settles.jsonl" "$d/eval.log" "$d/knobs.json" "../results/$c/" 2>/dev/null || true
+            fi
+          done
+          for m in live213-171 live213-200 sim213-171 sim213-200; do
+            d="backtest/runs/$m"
+            if [ -f "$d/result.json" ]; then
+              mkdir -p "../results/$m"
+              cp "$d/result.json" "$d/admits.jsonl" "$d/settles.jsonl" "$d/eval.log" "$d/knobs.json" "../results/$m/" 2>/dev/null || true
+              [ -f "$d/beats_random.json" ] && cp "$d/beats_random.json" "../results/$m/"
+              [ -f "$d/hedger_report.json" ] && cp "$d/hedger_report.json" "../results/$m/"
+            fi
+          done
+          cp tilt-driver213.log ../results/ 2>/dev/null || true
+          cp tilt213-run.log ../results/ 2>/dev/null || true
+          echo "=== results ==="
+          find ../results -type f | sort
+          du -sh ../results
+
+      - name: Upload tilt results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tilt213-results
+          path: results/
+          retention-days: 30
+
+      - name: Disk space after tilt
+        if: always()
+        run: df -h
