@@ -1,0 +1,210 @@
+# .215 tilt (combine) — live215 + sim215, 8 chunks, then merges + scoring + risk part.
+#
+# Runs the full .215 tilt on the free GitHub Actions 2-core runner.
+# The .215 brain is the .214 tree (the FIRST PASS) combined with the
+# .213 research fix, the .212 likelihood brain's leg selection +
+# conviction sizing, and four new mechanisms: the silence fix
+# (2-key RULE_CEILING p_floor 0.9 / edge_min 0.02 + freeze tripwire +
+# refused-legs veto), one-point-more at the measured sweet spot
+# (band 0.9-1.0 x margin 0.00, PRA its own metric), the R2 pace gate,
+# and per-family research pre-feed (sports +0.2253 measured, 10
+# families unmeasured at 0.0). The tilt proves .215 makes REAL
+# DOLLARS at real $50 scale and keeps trading (no stall Nov 20-24,
+# rule never exceeds the ceiling, research does not lose money,
+# R2s make money, sweet-spot legs pay real dollars per win).
+# Long jobs run on GitHub Actions, not the local VM (owner rule) —
+# and never on the EC2 live host, where K9 is live and trading.
+#
+# What runs: run_tilt215.py (resume-safe; a re-run seeds completed
+# chunks from the phase artifact, so they are SKIPPED and only the
+# remaining chunks run fresh, then the phase's two merges).
+# Two parallel phase jobs (a phase is self-contained — its merges
+# need only its own chunks):
+# Live scale FIRST ($50 bankroll): live215-A -> live215-B (chained) ->
+# live215-171C (chained from B) -> live215-C (chained from B); then
+# live215-171 (A+B+171C) + live215-200 (A+B+C) merges.
+# Sim scale ($17.41): sim215-A/B/171C/C, same chaining; then
+# sim215-171 + sim215-200 merges.
+# The differential (analyze215.py) + counterfactuals run LOCALLY
+# afterwards — they read the .203/.201 baselines, which live on the
+# local VM.
+#
+# Trigger: this file landing on main (push, paths filter) runs it exactly
+# once, on the complete tree (fix #4 pattern). The payload tarballs do
+# NOT match the paths filter, so uploading them does not trigger this
+# workflow. workflow_dispatch is here for manual re-runs.
+# NOTE: each tarball upload DOES trigger the existing pytest workflow
+# (test.yml watches every push to main) — 1 short pytest run, ~5 min of
+# Actions time (only the tilt215-tilt tarball is new; the .204 deeper +
+# recorded_live tarballs are REUSED, already on main). That is the cost
+# of the Contents-API upload path.
+#
+# Payload: tilt215/tilt215-tilt.tar.gz (15,444,630 B, sha256
+# f48318b33f10c2dacaa52bb91fc88225908d42a625dcce6d430094dc9fff75e9)
+# + tilt204/tilt204-deeper.tar.gz + tilt204/tilt204-recorded_live.tar.gz
+# (REUSE — already on GitHub from .204 staging, byte-identical).
+# The tarball has ZERO top-level prefix (entries are backtest/, tree/,
+# run_tilt215.py, ... directly) and a full Extract-step simulation
+# passed rc=0 at staging. merge_chunks.py + merge_full.py are BOTH in
+# the tarball (the .212/.213 merge defect — the driver calls
+# stitch/merge_chunks.py from finish_config).
+# research_store/ (200 JSON files, 12 MB) is in the tarball at the
+# work-dir root — isolated_bot.py expects it there; without it the
+# research arm returns "unavailable" on every leg. If the driver log
+# says "research: RecordedResearchFetcher unavailable", the store did
+# not land at the work-dir root — stop and fix the extract, do not
+# let the tilt run blind.
+#
+# No secrets, no API keys, no live venue contact, no deploy. The tilt is a
+# paper backtest on recorded data (model prices). The only third-party dep
+# is numpy. Expected runtime ~1-3h per phase (4 chunks ~17-46m each,
+# merges/scoring ~10m) — well inside the 6h job limit. If a phase job
+# ever threatens 360 min, the driver supports --chunk / --merge per
+# invocation (the .209 shape); --phase all is local sequential only,
+# never on Actions.
+#
+# Two runner adaptations (no brain code changed):
+# - isolated_bot.py hardcodes ENTRY_FIX=/home/hatch/workspace/... for the
+#   price-trajectory sources. The workflow symlinks that path to the
+#   extracted tilt215/deeper/ dir, so the harness runs unchanged.
+# - The price cache (deeper_cache.npz) is validated by a signature built
+#   from the sources' mtimes + sizes. The workflow restores the original
+#   mtimes with touch, so the cache loads directly. If the sig ever
+#   mismatches, the first chunk rebuilds the cache from the sources
+#   (slower, still correct) and later chunks hit the rebuilt cache.
+#   Cache signature VERIFIED at staging: stored sig matches the computed
+#   sig exactly (1795514949.0613108:73877203:1795514950.7272139:32046485:
+#   1795514950.7552319:248749) — same sources as .204/.206/.213/.214.
+name: .215 tilt (live+sim, 8 chunks)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/tilt215.yml'
+  workflow_dispatch:
+
+jobs:
+  tilt215:
+    name: tilt215-${{ matrix.phase }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: [live, sim]
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          echo "=== disk before cleanup ==="
+          df -h
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          echo "=== disk after cleanup ==="
+          df -h
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy
+
+      - name: Extract tilt payload
+        run: |
+          set -e
+          ls -la tilt215/ tilt204/
+          mkdir -p tilt215
+          tar -xzf tilt204/tilt204-recorded_live.tar.gz -C tilt215/
+          tar -xzf tilt204/tilt204-deeper.tar.gz -C tilt215/
+          tar -xzf tilt215/tilt215-tilt.tar.gz -C tilt215/
+          echo "=== payload layout ==="
+          ls tilt215/ tilt215/backtest/
+          test -f tilt215/backtest/deeper_cache.npz
+          test -f tilt215/deeper/trajectories_all.json
+          test -f tilt215/deeper/verdicts_all.json
+          test -f tilt215/deeper/manifest.json
+          test -f tilt215/recorded_live/20261020_BOSDET.jsonl
+          test -f tilt215/run_tilt215.py
+          test -d tilt215/research_store
+          echo "payload OK"
+
+      - name: Wire the ENTRY_FIX path (isolated_bot.py hardcodes it)
+        run: |
+          sudo mkdir -p /home/hatch/workspace/job9-blueprint-brain-20261124
+          sudo ln -s "$GITHUB_WORKSPACE/tilt215/deeper" /home/hatch/workspace/job9-blueprint-brain-20261124/deeper
+          ls -la /home/hatch/workspace/job9-blueprint-brain-20261124/deeper/
+
+      - name: Restore source mtimes so the price cache validates
+        run: |
+          touch -d @1795514949.0613108 tilt215/deeper/trajectories_all.json
+          touch -d @1795514950.7272139 tilt215/deeper/verdicts_all.json
+          touch -d @1795514950.7552319 tilt215/deeper/manifest.json
+          python3 - <<'EOF'
+          import numpy as np, os
+          z = np.load('tilt215/backtest/deeper_cache.npz', allow_pickle=True)
+          sig = "%s:%s:%s:%s:%s:%s" % (
+              os.path.getmtime('tilt215/deeper/trajectories_all.json'), os.path.getsize('tilt215/deeper/trajectories_all.json'),
+              os.path.getmtime('tilt215/deeper/verdicts_all.json'), os.path.getsize('tilt215/deeper/verdicts_all.json'),
+              os.path.getmtime('tilt215/deeper/manifest.json'), os.path.getsize('tilt215/deeper/manifest.json'))
+          print('computed sig:', sig)
+          print('stored   sig:', str(z['sig']))
+          print('CACHE VALID' if sig == str(z['sig']) else 'CACHE MISMATCH - first chunk will rebuild from sources (slower, still correct)')
+          EOF
+
+      - name: Run the .215 tilt phase (4 chunks + 2 merges)
+        run: |
+          set -o pipefail
+          cd tilt215
+          python3 run_tilt215.py --phase ${{ matrix.phase }} 2>&1 | tee tilt215-run-${{ matrix.phase }}.log
+          echo "=== driver log tail ==="
+          tail -25 tilt-driver215.log
+
+      - name: Assemble results artifact
+        if: always()
+        run: |
+          P="${{ matrix.phase }}215"
+          mkdir -p results
+          cd tilt215
+          for c in $P-A $P-B $P-171C $P-C; do
+            d="backtest/runs/$c"
+            if [ -f "$d/result.json" ]; then
+              mkdir -p "../results/$c"
+              cp "$d/result.json" "$d/admits.jsonl" "$d/settles.jsonl" "$d/eval.log" "$d/knobs.json" "../results/$c/" 2>/dev/null || true
+            fi
+          done
+          for m in $P-171 $P-200; do
+            d="backtest/runs/$m"
+            if [ -f "$d/result.json" ]; then
+              mkdir -p "../results/$m"
+              cp "$d/result.json" "$d/admits.jsonl" "$d/settles.jsonl" "$d/eval.log" "$d/knobs.json" "../results/$m/" 2>/dev/null || true
+              [ -f "$d/beats_random.json" ] && cp "$d/beats_random.json" "../results/$m/"
+              [ -f "$d/hedger_report.json" ] && cp "$d/hedger_report.json" "../results/$m/"
+            fi
+          done
+          cp tilt-driver215.log ../results/ 2>/dev/null || true
+          cp tilt215-run-${{ matrix.phase }}.log ../results/ 2>/dev/null || true
+          echo "=== results ==="
+          find ../results -type f | sort
+          du -sh ../results
+
+      - name: Upload tilt results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tilt215-results-${{ matrix.phase }}
+          path: results/
+          retention-days: 30
+
+      - name: Disk space after tilt
+        if: always()
+        run: df -h
