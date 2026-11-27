@@ -1,0 +1,17 @@
+# Never commit secrets, credentials, keys, live state, or payload data.
+# The payload (code under test + recorded data + model) lives in the
+# private repo and is pulled at run time. This repo holds only the
+# harness (workflows + README + LICENSE).
+.env
+*.env
+*.pem
+*.key
+*.pyc
+__pycache__/
+.pytest_cache/
+data/
+.tmp/
+*.tar.gz
+*.npz
+*.jsonl
+.DS_Store
